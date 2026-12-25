@@ -1,10 +1,30 @@
 """Firewall integration using nftables argument lists, IPv4/IPv6 sets, and gateway protection."""
 
 import ipaddress
+import re
 import socket
 import struct
 import subprocess
 from pathlib import Path
+
+VALID_NFT_FAMILIES = frozenset({"ip", "ip6", "inet", "arp", "bridge", "netdev"})
+_NFT_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
+
+
+def _validate_nft_identifier(value: str, label: str) -> str:
+    if not _NFT_IDENT_RE.match(value):
+        raise ValueError(f"Invalid nftables {label}: {value!r}")
+    return value
+
+
+def _normalize_ip(ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    addr = ipaddress.ip_address(ip)
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.scope_id is not None:
+            addr = ipaddress.IPv6Address(addr.packed)
+        if addr.ipv4_mapped:
+            return addr.ipv4_mapped
+    return addr
 
 
 def detect_protected_ips() -> set[str]:
@@ -17,9 +37,9 @@ def detect_protected_ips() -> set[str]:
             if len(cols) >= 3 and cols[1] == "00000000" and cols[2] != "00000000":
                 try:
                     gw_int = int(cols[2], 16)
-                    gw_ip = socket.inet_ntoa(struct.pack("<I", gw_int))
+                    gw_ip = socket.inet_ntoa(struct.pack("=I", gw_int))
                     protected.add(gw_ip)
-                except (ValueError, OSError):
+                except (ValueError, OSError, struct.error):
                     pass
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None):
@@ -41,15 +61,21 @@ class Firewall:
         protect_host_and_gateway: bool = True,
         dry_run: bool = True,
     ) -> None:
+        if timeout_seconds < 1:
+            raise ValueError("timeout_seconds must be >= 1")
         parts = table.split()
         if len(parts) != 2:
             raise ValueError("table must be '<family> <name>', e.g. 'inet filter'")
-        self.table_family, self.table_name = parts
-        self.ipv4_set = ipv4_set
-        self.ipv6_set = ipv6_set
+        family, table_name = parts
+        if family not in VALID_NFT_FAMILIES:
+            raise ValueError(f"Unsupported nftables table family: {family!r}")
+        self.table_family = family
+        self.table_name = _validate_nft_identifier(table_name, "table name")
+        self.ipv4_set = _validate_nft_identifier(ipv4_set, "ipv4_set")
+        self.ipv6_set = _validate_nft_identifier(ipv6_set, "ipv6_set")
         self.timeout_seconds = timeout_seconds
 
-        raw_allow = set(allowlist or {"127.0.0.0/8", "::1/128"})
+        raw_allow = {"127.0.0.0/8", "::1/128"} if allowlist is None else set(allowlist)
         if protect_host_and_gateway:
             raw_allow |= detect_protected_ips()
         self.allowed_networks = [ipaddress.ip_network(entry, strict=False) for entry in raw_allow]
@@ -57,15 +83,11 @@ class Firewall:
         self.commands_run: list[list[str]] = []
 
     def is_allowed(self, ip: str) -> bool:
-        addr = ipaddress.ip_address(ip)
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-            addr = addr.ipv4_mapped
+        addr = _normalize_ip(ip)
         return any(addr in net for net in self.allowed_networks)
 
     def block(self, ip: str, duration_seconds: int | None = None) -> bool:
-        addr = ipaddress.ip_address(ip)
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-            addr = addr.ipv4_mapped
+        addr = _normalize_ip(ip)
         if self.is_allowed(str(addr)):
             return False
 
